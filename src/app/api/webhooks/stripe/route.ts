@@ -1,16 +1,17 @@
-import { NextRequest, NextResponse } from "next/server";
-import { stripe } from "@lib/stripe";
-import { createClient } from "@supabase/supabase-js";
-import Stripe from "stripe";
+import { NextResponse } from 'next/server';
+import Stripe from 'stripe';
+import { createClient } from '@supabase/supabase-js';
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
-export async function POST(req: NextRequest) {
+export async function POST(req: Request) {
   const body = await req.text();
-  const sig = req.headers.get("stripe-signature")!;
+  const sig = req.headers.get('stripe-signature')!;
 
   let event: Stripe.Event;
 
@@ -21,69 +22,52 @@ export async function POST(req: NextRequest) {
       process.env.STRIPE_WEBHOOK_SECRET!
     );
   } catch (err: any) {
-    console.error("Webhook signature verification failed:", err.message);
-    return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
+    console.error('Webhook signature verification failed:', err.message);
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 400 });
   }
 
   try {
     switch (event.type) {
-      case "checkout.session.completed": {
+      case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
         const userId = session.metadata?.supabase_user_id;
-        const plan = session.metadata?.plan || "pro";
 
-        if (!userId) {
-          console.error("Missing userId in session metadata");
-          break;
+        if (userId && session.subscription) {
+          await supabaseAdmin.from('subscriptions').upsert({
+            user_id: userId,
+            stripe_customer_id: session.customer as string,
+            stripe_subscription_id: session.subscription as string,
+            status: 'active',
+            current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          }, { onConflict: 'user_id' });
         }
-
-        // Αποθήκευση της συνδρομής
-        await supabaseAdmin.from("subscriptions").upsert({
-          user_id: userId,
-          stripe_customer_id: session.customer as string,
-          stripe_subscription_id: session.subscription as string, // το ID της συνδρομής
-          plan: plan,
-          status: "active",
-          current_period_end: new Date(
-            Date.now() + 30 * 24 * 60 * 60 * 1000 // +30 ημέρες
-          ).toISOString(),
-        }, { onConflict: "user_id" });
-
-        console.log(`Subscription activated for user ${userId}`);
         break;
       }
-
-      case "customer.subscription.updated":
-      case "customer.subscription.deleted": {
+      case 'customer.subscription.updated':
+      case 'customer.subscription.deleted': {
         const subscription = event.data.object as Stripe.Subscription;
-        const status = subscription.status === "active" || subscription.status === "trialing"
-          ? "active"
-          : subscription.status === "past_due"
-          ? "past_due"
-          : "canceled";
+        const status = subscription.status === 'active' || subscription.status === 'trialing'
+          ? 'active'
+          : subscription.status === 'past_due'
+          ? 'past_due'
+          : 'canceled';
 
-        // Ενημέρωση της υπάρχουσας συνδρομής
         await supabaseAdmin
-          .from("subscriptions")
+          .from('subscriptions')
           .update({
-            status: status,
-            current_period_end: new Date(
-              subscription.current_period_end * 1000
-            ).toISOString(),
+            status,
+            current_period_end: new Date(subscription.current_period_end * 1000).toISOString(),
           })
-          .eq("stripe_subscription_id", subscription.id); // Βρες τη σωστή γραμμή
-
-        console.log(`Subscription ${subscription.id} updated to ${status}`);
+          .eq('stripe_subscription_id', subscription.id);
         break;
       }
-
       default:
         console.log(`Unhandled event type: ${event.type}`);
     }
 
     return NextResponse.json({ received: true });
   } catch (error: any) {
-    console.error("Webhook handler error:", error);
-    return NextResponse.json({ error: "Webhook handler failed" }, { status: 500 });
+    console.error('Webhook handler error:', error);
+    return NextResponse.json({ error: 'Webhook handler failed' }, { status: 500 });
   }
 }
